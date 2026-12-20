@@ -1,0 +1,1010 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DeepSeek V4 KV Cache on k-Pools — llama.cpp #34996</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap">
+<style>
+:root {
+  --bg: #f6f7f9;
+  --surface: #ffffff;
+  --surface-2: #eef1f5;
+  --fg: #1b2330;
+  --muted: #5b6677;
+  --rule: #d9dee6;
+
+  --raw: #2f62c9;       /* raw window / iSWA */
+  --raw-soft: #d9e4fb;
+  --side: #c47a12;      /* F32 side rows */
+  --side-soft: #f7e4c5;
+  --pool: #1e7f5c;      /* compressed k-pools */
+  --pool-soft: #d4f0e4;
+  --prune: #c23b4b;     /* pruned / danger / -inf */
+  --prune-soft: #fadbe0;
+  --seqb: #7b4bc4;      /* sequence B / divergent */
+  --seqb-soft: #e9dff9;
+  --on: #ffffff;
+
+  --font-display: "Space Grotesk", "Segoe UI", system-ui, sans-serif;
+  --font-body: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #11151c;
+    --surface: #181e27;
+    --surface-2: #202734;
+    --fg: #e5e9f0;
+    --muted: #98a3b4;
+    --rule: #2c3544;
+    --raw: #7aa2f7;
+    --raw-soft: #1d2d4e;
+    --side: #e9a23b;
+    --side-soft: #433015;
+    --pool: #4cc99b;
+    --pool-soft: #163b2d;
+    --prune: #f06c7a;
+    --prune-soft: #471d24;
+    --seqb: #b38bfa;
+    --seqb-soft: #31214b;
+    --on: #11151c;
+    color-scheme: dark;
+  }
+}
+
+:root[data-theme="dark"] {
+  --bg: #11151c;
+  --surface: #181e27;
+  --surface-2: #202734;
+  --fg: #e5e9f0;
+  --muted: #98a3b4;
+  --rule: #2c3544;
+  --raw: #7aa2f7;
+  --raw-soft: #1d2d4e;
+  --side: #e9a23b;
+  --side-soft: #433015;
+  --pool: #4cc99b;
+  --pool-soft: #163b2d;
+  --prune: #f06c7a;
+  --prune-soft: #471d24;
+  --seqb: #b38bfa;
+  --seqb-soft: #31214b;
+  --on: #11151c;
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font-body);
+  font-size: 16px;
+  line-height: 1.62;
+  padding: 0 max(16px, env(safe-area-inset-left, 0px)) 4.5rem;
+}
+
+.wrap {
+  max-width: 900px;
+  margin: 0 auto;
+  display: grid;
+  gap: 3.25rem;
+}
+
+.prose { max-width: 68ch; }
+
+/* Top bar */
+.topbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 1rem;
+  padding-top: 1.5rem;
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+.topbar a { color: var(--muted); text-decoration: none; }
+.topbar a:hover { color: var(--fg); text-decoration: underline; }
+.theme-btn {
+  background: var(--surface);
+  color: var(--fg);
+  border: 1px solid var(--rule);
+  border-radius: 6px;
+  padding: 0.3rem 0.65rem;
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  cursor: pointer;
+}
+.theme-btn:hover { border-color: var(--muted); }
+
+header {
+  display: grid;
+  gap: 1rem;
+}
+
+.eyebrow {
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--muted);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem 0.9rem;
+  align-items: center;
+}
+.eyebrow a { color: inherit; }
+
+h1, h2, h3 {
+  font-family: var(--font-display);
+  margin: 0;
+  letter-spacing: -0.015em;
+  text-wrap: balance;
+}
+h1 { font-size: clamp(2rem, 5vw, 2.95rem); line-height: 1.08; font-weight: 700; }
+h2 { font-size: 1.5rem; line-height: 1.2; font-weight: 600; }
+h3 { font-size: 1.08rem; line-height: 1.3; font-weight: 600; }
+
+p { margin: 0; }
+section { display: grid; gap: 1.1rem; }
+
+code, .mono {
+  font-family: var(--font-mono);
+  font-size: 0.87em;
+}
+code {
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  border-radius: 4px;
+  padding: 0.06em 0.35em;
+}
+
+.lede {
+  font-size: 1.12rem;
+  color: var(--muted);
+  max-width: 65ch;
+}
+.lede strong { color: var(--fg); font-weight: 600; }
+
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+.chip {
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  padding: 0.25rem 0.6rem;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  color: var(--muted);
+}
+.chip.good { color: var(--pool); border-color: var(--pool); background: var(--pool-soft); }
+.chip.neon { color: var(--raw); border-color: var(--raw); background: var(--raw-soft); }
+
+.key {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 1.25rem;
+  font-size: 0.84rem;
+  color: var(--muted);
+}
+.key span { display: inline-flex; align-items: center; gap: 0.45rem; }
+.sw { width: 13px; height: 13px; border-radius: 3px; display: inline-block; }
+.sw.raw { background: var(--raw); }
+.sw.side { background: var(--side); }
+.sw.pool { background: var(--pool); }
+.sw.seqb { background: var(--seqb); }
+.sw.prune { background: var(--prune); }
+
+figure { margin: 0; display: grid; gap: 0.7rem; }
+.fig {
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  border-radius: 10px;
+  padding: 1.25rem;
+  overflow-x: auto;
+}
+.fig svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  min-width: 640px;
+}
+figcaption {
+  font-size: 0.89rem;
+  color: var(--muted);
+  max-width: 72ch;
+}
+
+/* Interactive controls */
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+.seg {
+  display: inline-flex;
+  background: var(--surface-2);
+  border: 1px solid var(--rule);
+  border-radius: 8px;
+  padding: 3px;
+  gap: 3px;
+}
+.seg button {
+  background: transparent;
+  border: none;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+  padding: 0.35rem 0.75rem;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s;
+}
+.seg button.active {
+  background: var(--surface);
+  color: var(--fg);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+  font-weight: 500;
+}
+
+/* Cards & grids */
+.grid-2 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 1rem;
+}
+.card {
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  border-radius: 10px;
+  padding: 1.15rem 1.25rem;
+  display: grid;
+  gap: 0.55rem;
+  align-content: start;
+}
+.card .tag {
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+.card ul {
+  margin: 0;
+  padding-left: 1.15rem;
+  display: grid;
+  gap: 0.35rem;
+  font-size: 0.93rem;
+}
+
+/* Interactive simulator */
+.sim-box {
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  border-radius: 10px;
+  padding: 1.25rem;
+  display: grid;
+  gap: 1rem;
+}
+.sim-grid {
+  display: grid;
+  gap: 0.85rem;
+}
+.sim-row {
+  display: grid;
+  grid-template-columns: 120px 1fr;
+  gap: 0.75rem;
+  align-items: center;
+}
+@media (max-width: 600px) {
+  .sim-row { grid-template-columns: 1fr; gap: 0.35rem; }
+}
+.sim-label {
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+.cells {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.cell {
+  min-width: 42px;
+  padding: 0.3rem 0.42rem;
+  border-radius: 6px;
+  border: 1px solid var(--rule);
+  background: var(--surface-2);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  text-align: center;
+  cursor: pointer;
+  transition: transform 0.1s, border-color 0.15s, background 0.15s;
+  user-select: none;
+}
+.cell:hover { transform: translateY(-1px); border-color: var(--fg); }
+.cell.shared { background: var(--pool-soft); border-color: var(--pool); color: var(--fg); }
+.cell.seqa { background: var(--raw-soft); border-color: var(--raw); color: var(--fg); }
+.cell.seqb { background: var(--seqb-soft); border-color: var(--seqb); color: var(--fg); }
+.cell.highlight { box-shadow: 0 0 0 2px var(--side); background: var(--side-soft); border-color: var(--side); }
+.cell.standin { background: var(--prune-soft); border-color: var(--prune); border-style: dashed; color: var(--prune); }
+.cell small { display: block; font-size: 0.65rem; color: var(--muted); }
+
+.sim-note {
+  font-size: 0.88rem;
+  color: var(--muted);
+  background: var(--surface-2);
+  border-radius: 8px;
+  padding: 0.75rem 0.95rem;
+  border-left: 3px solid var(--pool);
+}
+.sim-note strong { color: var(--fg); }
+
+/* Metrics & tables */
+.bars {
+  display: grid;
+  gap: 0.85rem;
+}
+.bar-item { display: grid; gap: 0.3rem; }
+.bar-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: 0.88rem;
+}
+.bar-track {
+  height: 11px;
+  background: var(--surface-2);
+  border-radius: 999px;
+  overflow: hidden;
+}
+.bar-fill {
+  height: 100%;
+  border-radius: 999px;
+}
+.bar-fill.old { background: var(--muted); opacity: 0.45; }
+.bar-fill.new { background: var(--pool); }
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.9rem;
+}
+th, td {
+  text-align: left;
+  padding: 0.55rem 0.7rem;
+  border-bottom: 1px solid var(--rule);
+}
+th {
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+td.num, th.num { text-align: right; font-family: var(--font-mono); }
+.delta-good { color: var(--pool); font-weight: 600; }
+
+/* SVG text classes */
+.t { fill: currentColor; font-family: var(--font-body); font-size: 12px; }
+.t-m { fill: var(--muted); font-family: var(--font-body); font-size: 11.5px; }
+.t-mono { fill: var(--muted); font-family: var(--font-mono); font-size: 10.5px; }
+.t-h { fill: currentColor; font-family: var(--font-display); font-size: 13.5px; font-weight: 600; }
+.t-raw { fill: var(--raw); font-family: var(--font-body); font-size: 12px; font-weight: 600; }
+.t-side { fill: var(--side); font-family: var(--font-body); font-size: 12px; font-weight: 600; }
+.t-pool { fill: var(--pool); font-family: var(--font-body); font-size: 12px; font-weight: 600; }
+.t-prune { fill: var(--prune); font-family: var(--font-body); font-size: 12px; font-weight: 600; }
+.t-seqb { fill: var(--seqb); font-family: var(--font-body); font-size: 12px; font-weight: 600; }
+
+footer {
+  border-top: 1px solid var(--rule);
+  padding-top: 1.5rem;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.75rem 1.5rem;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+footer a { color: var(--fg); text-decoration: none; }
+footer a:hover { text-decoration: underline; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="topbar">
+    <div>
+      <a href="/pr-explainers/">← pr-explainers</a>
+      &nbsp;/&nbsp;
+      <a href="https://github.com/ggml-org/llama.cpp/pull/34996" target="_blank" rel="noopener">ggml-org/llama.cpp#34996</a>
+    </div>
+    <button class="theme-btn" id="themeBtn" type="button">Toggle theme</button>
+  </div>
+
+  <header>
+    <div class="eyebrow">
+      <span>PR Explainer</span>
+      <span>·</span>
+      <a href="https://github.com/ggml-org/llama.cpp/pull/34996" target="_blank" rel="noopener">ggml-org/llama.cpp #34996</a>
+      <span>·</span>
+      <span>branch <code>aman/dsv4-kpool</code></span>
+    </div>
+    <h1>DeepSeek V4 / V4.1 KV Cache on k-Pools</h1>
+    <p class="lede">
+      Rewrites <code>llama_kv_cache_dsv4</code> onto unified <code>llama_kv_cache</code> pools so
+      <strong><code>-kvu</code> actually shares memory</strong>, sequences with identical prefixes
+      <strong>deduplicate compressed blocks</strong>, and multi-slot DSpark verify batches stay fast—while
+      deleting 1,107 net lines of code.
+    </p>
+    <div class="chips">
+      <span class="chip good">+1,953 / −3,060 lines (9 files)</span>
+      <span class="chip">State format v2</span>
+      <span class="chip">DeepSeek V4 &amp; V4.1</span>
+      <span class="chip neon">Created by neon</span>
+    </div>
+  </header>
+
+  <!-- SECTION 1: PROBLEM -->
+  <section>
+    <h2>1. Why the old DSV4 cache broke down with <code>-kvu</code></h2>
+    <p class="prose">
+      On <code>master</code>, <code>llama_kv_cache_dsv4</code> ignored the unified KV cache flag. Every sequence
+      allocated its own compressor state and its own compressed rows, multiplying compressed-pool VRAM by
+      <code>n_seq_max</code> even when all slots shared the same system prompt or conversation prefix.
+      Worse, the DSV4.1 gather path only handled a single stream—so under <strong>DSpark speculative decoding</strong>
+      with multiple slots, the verify batch fell back to a dense path that copied every compressed row per layer.
+    </p>
+
+    <div class="controls">
+      <span class="mono" style="font-size:0.8rem;color:var(--muted);">Compare 4 slots sharing a prefix:</span>
+      <div class="seg" id="cmpToggle">
+        <button type="button" class="active" data-mode="master">Master (per-seq silos)</button>
+        <button type="button" data-mode="pr">PR #34996 (unified k-pools)</button>
+      </div>
+    </div>
+
+    <figure>
+      <div class="fig" id="cmpFig"></div>
+      <figcaption id="cmpCap"></figcaption>
+    </figure>
+  </section>
+
+  <!-- SECTION 2: THREE-TIER ARCHITECTURE -->
+  <section>
+    <h2>2. The three-tier k-pool architecture</h2>
+    <p class="prose">
+      A compressed row in DeepSeek V4 / V4.1 is a learned pool of <code>ratio</code> consecutive tokens
+      (or <code>2 × ratio</code> with overlap for CSA/LID: the previous block plus its own block).
+      Instead of maintaining custom per-sequence compressor buffers and rollback snapshots, PR #34996 splits
+      the cache into three clean, composable layers:
+    </p>
+
+    <div class="key">
+      <span><i class="sw raw"></i><code>kv_raw</code> — iSWA token window</span>
+      <span><i class="sw side"></i><code>llama_dsv4_side</code> — F32 [kv | score] side rows</span>
+      <span><i class="sw pool"></i><code>kv_csa / kv_hca / kv_lid</code> — compressed block pools</span>
+    </div>
+
+    <figure>
+      <div class="fig">
+        <svg viewBox="0 0 820 310" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Three-tier k-pool architecture diagram">
+          <defs>
+            <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--muted)"/>
+            </marker>
+            <marker id="arr-pool" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--pool)"/>
+            </marker>
+          </defs>
+
+          <!-- Tier 1: kv_raw -->
+          <rect x="16" y="20" width="235" height="250" rx="10" fill="var(--raw-soft)" stroke="var(--raw)" stroke-width="1.5"/>
+          <text x="32" y="46" class="t-raw">1. Raw Window (kv_raw)</text>
+          <text x="32" y="64" class="t-mono">llama_kv_cache_iswa</text>
+          <text x="32" y="88" class="t">• Unified or 1 stream/seq</text>
+          <text x="32" y="108" class="t">• Window raised to get_span()</text>
+          <text x="32" y="126" class="t-m">  + n_rs_seq rollback margin</text>
+          <text x="32" y="148" class="t">• Attn mask still uses model</text>
+          <text x="32" y="166" class="t-m">  n_swa</text>
+
+          <!-- Cells visual inside kv_raw -->
+          <text x="32" y="196" class="t-mono">raw cells (row index r):</text>
+          <g transform="translate(32, 206)">
+            <rect x="0" y="0" width="36" height="36" rx="4" fill="var(--surface)" stroke="var(--raw)"/>
+            <text x="18" y="16" text-anchor="middle" class="t-mono">r=0</text>
+            <text x="18" y="30" text-anchor="middle" class="t-m">p0</text>
+            <rect x="42" y="0" width="36" height="36" rx="4" fill="var(--surface)" stroke="var(--raw)"/>
+            <text x="60" y="16" text-anchor="middle" class="t-mono">r=1</text>
+            <text x="60" y="30" text-anchor="middle" class="t-m">p1</text>
+            <rect x="84" y="0" width="36" height="36" rx="4" fill="var(--surface)" stroke="var(--raw)"/>
+            <text x="102" y="16" text-anchor="middle" class="t-mono">r=2</text>
+            <text x="102" y="30" text-anchor="middle" class="t-m">p2</text>
+            <rect x="126" y="0" width="36" height="36" rx="4" fill="var(--surface)" stroke="var(--raw)"/>
+            <text x="144" y="16" text-anchor="middle" class="t-mono">r=3</text>
+            <text x="144" y="30" text-anchor="middle" class="t-m">p3</text>
+            <rect x="168" y="0" width="34" height="36" rx="4" fill="var(--surface)" stroke="var(--raw)" stroke-dasharray="3 2"/>
+            <text x="185" y="22" text-anchor="middle" class="t-mono">…</text>
+          </g>
+
+          <!-- Arrow 1 -> 2 -->
+          <line x1="251" y1="145" x2="290" y2="145" stroke="var(--muted)" stroke-width="1.6" marker-end="url(#arr)"/>
+          <text x="270" y="136" text-anchor="middle" class="t-mono">same</text>
+          <text x="270" y="160" text-anchor="middle" class="t-mono">row id</text>
+
+          <!-- Tier 2: side -->
+          <rect x="294" y="20" width="232" height="250" rx="10" fill="var(--side-soft)" stroke="var(--side)" stroke-width="1.5"/>
+          <text x="310" y="46" class="t-side">2. Side Storage (side_*)</text>
+          <text x="310" y="64" class="t-mono">llama_dsv4_side (F32)</text>
+          <text x="310" y="88" class="t">• [2 × n_embd, n_rows]</text>
+          <text x="310" y="106" class="t-m">  stores [kv | score] per token</text>
+          <text x="310" y="128" class="t">• 1-to-1 with kv_raw cell ids</text>
+          <text x="310" y="148" class="t">• Members before pos 0 read</text>
+          <text x="310" y="166" class="t-m">  stand-in row masked w/ −inf</text>
+
+          <text x="310" y="196" class="t-mono">gather via plan.read_idxs:</text>
+          <g transform="translate(310, 206)">
+            <rect x="0" y="0" width="198" height="36" rx="5" fill="var(--surface)" stroke="var(--side)"/>
+            <text x="99" y="16" text-anchor="middle" class="t-mono">[kv | score] × n_members</text>
+            <text x="99" y="30" text-anchor="middle" class="t-m">masked softmax → weighted sum</text>
+          </g>
+
+          <!-- Arrow 2 -> 3 -->
+          <line x1="526" y1="145" x2="565" y2="145" stroke="var(--pool)" stroke-width="1.8" marker-end="url(#arr-pool)"/>
+          <text x="545" y="135" text-anchor="middle" class="t-mono">on block</text>
+          <text x="545" y="160" text-anchor="middle" class="t-mono">complete</text>
+
+          <!-- Tier 3: pools -->
+          <rect x="569" y="20" width="235" height="250" rx="10" fill="var(--pool-soft)" stroke="var(--pool)" stroke-width="1.5"/>
+          <text x="585" y="46" class="t-pool">3. Block Pools (kv_csa/hca/lid)</text>
+          <text x="585" y="64" class="t-mono">llama_kv_cache instances</text>
+          <text x="585" y="88" class="t">• Cell pos = block index b</text>
+          <text x="585" y="108" class="t">• Computed once when last</text>
+          <text x="585" y="126" class="t-m">  token of block b arrives</text>
+          <text x="585" y="148" class="t">• Deduplicated: sequences w/</text>
+          <text x="585" y="166" class="t-m">  same member cells share cell</text>
+
+          <text x="585" y="196" class="t-mono">pool cells (pos = block b):</text>
+          <g transform="translate(585, 206)">
+            <rect x="0" y="0" width="60" height="36" rx="4" fill="var(--surface)" stroke="var(--pool)"/>
+            <text x="30" y="16" text-anchor="middle" class="t-mono">b=0</text>
+            <text x="30" y="30" text-anchor="middle" class="t-pool">{s0, s1}</text>
+            <rect x="66" y="0" width="60" height="36" rx="4" fill="var(--surface)" stroke="var(--pool)"/>
+            <text x="96" y="16" text-anchor="middle" class="t-mono">b=1</text>
+            <text x="96" y="30" text-anchor="middle" class="t-raw">{s0}</text>
+            <rect x="132" y="0" width="64" height="36" rx="4" fill="var(--surface)" stroke="var(--seqb)"/>
+            <text x="164" y="16" text-anchor="middle" class="t-mono">b=1</text>
+            <text x="164" y="30" text-anchor="middle" class="t-seqb">{s1}</text>
+          </g>
+
+          <text x="410" y="295" text-anchor="middle" class="t-m">
+            When ratio == 1, side is null: the pool reads directly from the token in the current ubatch.
+          </text>
+        </svg>
+      </div>
+      <figcaption>
+        Data flow from raw token arrival to compressed pool storage. Because <code>kv_csa</code>, <code>kv_hca</code>,
+        and <code>kv_lid</code> are standard <code>llama_kv_cache</code> instances (with cell position = block index),
+        prefix copying (<code>seq_cp</code>), sequence sharing, and eviction reuse standard KV cache machinery.
+      </figcaption>
+    </figure>
+  </section>
+
+  <!-- SECTION 3: INTERACTIVE POOLING SIMULATOR -->
+  <section>
+    <h2>3. Interactive: block pooling &amp; deduplication</h2>
+    <p class="prose">
+      Suppose <strong>seq 0</strong> and <strong>seq 1</strong> share tokens <code>p0..p7</code> (via <code>seq_cp</code>
+      or batched prompt decoding) and diverge at <code>p8</code>. Click any compressed block below to see which
+      side-storage member rows feed into it, and notice how overlapping pools (CSA/LID) handle block <code>b = 0</code>.
+    </p>
+
+    <div class="sim-box">
+      <div class="controls">
+        <span class="mono" style="font-size:0.8rem;color:var(--muted);">Compressor type (ratio = 4):</span>
+        <div class="seg" id="poolMode">
+          <button type="button" class="active" data-overlap="true">CSA / LID (overlap = 2×ratio = 8)</button>
+          <button type="button" data-overlap="false">HCA (no overlap = ratio = 4)</button>
+        </div>
+      </div>
+
+      <div class="sim-grid" id="simGrid"></div>
+      <div class="sim-note" id="simNote"></div>
+    </div>
+  </section>
+
+  <!-- SECTION 4: GRAPH TOPOLOGY -->
+  <section>
+    <h2>4. Fixed graph topology per context</h2>
+    <p class="prose">
+      A subtle constraint in <code>llama.cpp</code> is that the compute graph topology should not flip-flop from ubatch
+      to ubatch (otherwise <code>ggml_backend_sched</code> reallocates buffers). PR #34996 picks <strong>one read
+      representation per context</strong> via <code>get_reads_view() = !unified || n_seq_max == 1</code>:
+    </p>
+
+    <div class="grid-2">
+      <div class="card">
+        <span class="tag" style="color:var(--raw);">view = true · !unified || n_seq_max == 1</span>
+        <h3>Zero-copy stream views</h3>
+        <ul>
+          <li>Each slice reads a direct <code>ggml_view</code> of cells <code>[0, n_kv)</code> of its stream(s).</li>
+          <li>Matches how <code>master</code> reads caches—no gather, no copies.</li>
+          <li>Produces <strong>bit-identical logits</strong> to <code>master</code> on test models and mean KLD <code>0</code> on DeepSeek-V4-Flash.</li>
+        </ul>
+      </div>
+      <div class="card">
+        <span class="tag" style="color:var(--pool);">view = false · unified (-kvu) &amp; n_seq_max &gt; 1</span>
+        <h3>Row lists + <code>ggml_get_rows</code></h3>
+        <ul>
+          <li><code>build_reads()</code> fills <code>read_info.rows</code> (<code>I32 [n_kv, n_slices]</code>) per slice.</li>
+          <li>Graph gathers K rows via <code>ggml_get_rows</code>; raw window rows stay in cell order.</li>
+          <li>Handles arbitrary multi-slot DSpark verify batches without falling back to a dense per-layer copy.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 5: ROLLBACK & DSV4.1 PRUNING -->
+  <section>
+    <h2>5. Rollback without snapshots &amp; DSV4.1 prefill pruning</h2>
+    <p class="prose">
+      Previously, rolling back a sequence (e.g. speculative draft rejection or server cache reuse) required saving
+      compressor rollback snapshots. With side rows stored alongside raw window cells, <strong>no snapshots are
+      needed</strong>: <code>seq_rm(seq_id, p0, -1)</code> simply drops cells at <code>&ge; p0</code> and drops
+      <code>seq_id</code> from pools covering <code>&ge; p0</code>. On the next ubatch, any partial block is
+      recomputed directly from the surviving window + side rows.
+    </p>
+
+    <figure>
+      <div class="fig">
+        <svg viewBox="0 0 820 215" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Rollback bound and DSV4.1 pruning timeline">
+          <!-- Timeline axis -->
+          <line x1="30" y1="125" x2="790" y2="125" stroke="var(--rule)" stroke-width="2"/>
+
+          <!-- Pruned region (V4.1) -->
+          <rect x="30" y="92" width="175" height="33" rx="5" fill="var(--prune-soft)" stroke="var(--prune)" stroke-dasharray="4 2"/>
+          <text x="117" y="113" text-anchor="middle" class="t-prune">V4.1 pruned (≤ pruned_max)</text>
+
+          <!-- Evicted SWA region -->
+          <rect x="209" y="92" width="130" height="33" rx="5" fill="var(--surface-2)" stroke="var(--rule)"/>
+          <text x="274" y="113" text-anchor="middle" class="t-m">SWA evicted</text>
+
+          <!-- Surviving raw window: span + margin -->
+          <rect x="343" y="92" width="140" height="33" rx="5" fill="var(--side-soft)" stroke="var(--side)"/>
+          <text x="413" y="113" text-anchor="middle" class="t-side">span (+ n_rs_seq)</text>
+
+          <!-- Rollback-safe region -->
+          <rect x="487" y="92" width="295" height="33" rx="5" fill="var(--pool-soft)" stroke="var(--pool)"/>
+          <text x="634" y="113" text-anchor="middle" class="t-pool">seq_rm(p0) allowed — exact rollback</text>
+
+          <!-- Marker: pos_min -->
+          <line x1="343" y1="62" x2="343" y2="152" stroke="var(--raw)" stroke-width="1.5" stroke-dasharray="3 2"/>
+          <text x="343" y="54" text-anchor="middle" class="t-raw">pos_min</text>
+          <text x="343" y="168" text-anchor="middle" class="t-mono">oldest raw cell</text>
+
+          <!-- Marker: seq_rm_min -->
+          <line x1="487" y1="42" x2="487" y2="152" stroke="var(--pool)" stroke-width="2"/>
+          <text x="487" y="34" text-anchor="middle" class="t-pool">seq_rm_min = seq_pos_min()</text>
+          <text x="487" y="168" text-anchor="middle" class="t-mono">pos_min + get_span()</text>
+
+          <!-- Marker: p_max -->
+          <line x1="782" y1="62" x2="782" y2="152" stroke="var(--muted)" stroke-width="1.5"/>
+          <text x="782" y="54" text-anchor="middle" class="t">pos_max</text>
+          <text x="782" y="168" text-anchor="middle" class="t-mono">latest token</text>
+
+          <!-- Bottom note -->
+          <text x="410" y="198" text-anchor="middle" class="t-m">
+            llama-server uses seq_pos_min() to decide whether a cached prefix can be rolled back &amp; reused.
+          </text>
+        </svg>
+      </div>
+      <figcaption>
+        <strong>Rollback safety &amp; DSV4.1 pruning:</strong> Rollback to <code>p0</code> is allowed only when
+        <code>p0 &ge; seq_rm_min(seq_id)</code>, ensuring the raw window still holds the full attention/pool span behind
+        <code>p0</code>—and stays strictly above <code>pruned_max[seq_id]</code> (for DSV4.1 layers after
+        <code>prune_layer</code> that skipped writing raw K for tokens older than <code>n_swa + n_rs_seq</code>).
+      </figcaption>
+    </figure>
+
+    <div class="card">
+      <span class="tag">Follow-up fix in commit aed9e0bf</span>
+      <h3>Hardening for concurrent DSpark &amp; server checkpoints</h3>
+      <ul>
+        <li>Keep <code>n_rs_seq</code> extra positions in the raw SWA window (while keeping <code>get_span()</code> on the model window) so concurrent SWA eviction in a unified cache cannot push <code>seq_rm_min</code> past a speculative rollback.</li>
+        <li>Return <code>model-&gt;hparams.n_swa</code> from <code>llama_model_n_swa()</code> for DSV4/DSV4.1 so <code>llama-server</code> creates context checkpoints when <code>swa_full</code> is off, and disable V4.1 prefill pruning when <code>swa_full</code> is enabled.</li>
+        <li>Trim <code>kv_raw-&gt;get_base()</code> alongside pools in partial-only <code>state_read</code>, and use <code>std::lower_bound</code> for <code>ri.n_visible</code> in <code>build_reads()</code>.</li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- SECTION 6: BENCHMARKS & VERIFICATION -->
+  <section>
+    <h2>6. Verification, memory &amp; throughput</h2>
+    <p class="prose">
+      Tested against <code>master</code> (<code>26c4f74c7</code>) on DGX Spark with DeepSeek-V4-Flash
+      (experts Q2_K, rest Q8_0) and synthetic <code>deepseek4-moe</code> / <code>deepseek41-moe</code> test models:
+    </p>
+
+    <div class="grid-2">
+      <div class="card">
+        <span class="tag">Memory · -kvu, 4 slots (test model)</span>
+        <h3>4× smaller compressed pools</h3>
+        <div class="bars">
+          <div class="bar-item">
+            <div class="bar-head"><span>CSA pool (master)</span><span class="mono">8.00 MiB</span></div>
+            <div class="bar-track"><div class="bar-fill old" style="width:100%"></div></div>
+          </div>
+          <div class="bar-item">
+            <div class="bar-head"><span>CSA pool (PR #34996)</span><span class="mono delta-good">2.03 MiB (−75%)</span></div>
+            <div class="bar-track"><div class="bar-fill new" style="width:25.4%"></div></div>
+          </div>
+          <div class="bar-item">
+            <div class="bar-head"><span>Indexer pool (master)</span><span class="mono">16.00 MiB</span></div>
+            <div class="bar-track"><div class="bar-fill old" style="width:100%"></div></div>
+          </div>
+          <div class="bar-item">
+            <div class="bar-head"><span>Indexer pool (PR #34996)</span><span class="mono delta-good">4.06 MiB (−75%)</span></div>
+            <div class="bar-track"><div class="bar-fill new" style="width:25.4%"></div></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <span class="tag">Throughput · llama-server, DGX Spark, DSpark, -kvu</span>
+        <h3>Aggregate tokens/sec</h3>
+        <table>
+          <thead>
+            <tr><th>Slots</th><th class="num">master</th><th class="num">PR #34996</th><th class="num">Delta</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>1 slot</td><td class="num">28.6</td><td class="num">30.9</td><td class="num delta-good">+8.0%</td></tr>
+            <tr><td>4 slots</td><td class="num">54.3</td><td class="num">54.6</td><td class="num delta-good">+0.6%</td></tr>
+            <tr><td>8 slots</td><td class="num">68.1</td><td class="num">72.7</td><td class="num delta-good">+6.8%</td></tr>
+          </tbody>
+        </table>
+        <p style="font-size:0.84rem;color:var(--muted);">
+          At 4 slots, 88% of step time is the MoE cost of the 16-token verify rather than cache overhead.
+        </p>
+      </div>
+    </div>
+
+    <div class="card">
+      <span class="tag">Correctness · llama-perplexity &amp; test-llama-context</span>
+      <table>
+        <thead>
+          <tr><th>Check</th><th>Mode</th><th>Result</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>DeepSeek-V4-Flash KLD (<code>-c 2048 -b 8192 --chunks 8</code>)</td>
+            <td><code>without -kvu</code></td>
+            <td>Mean KLD <strong>0</strong>, max <code>0.000061</code>, <strong>100%</strong> top-token match</td>
+          </tr>
+          <tr>
+            <td>DeepSeek-V4-Flash KLD</td>
+            <td><code>with -kvu</code></td>
+            <td>Mean KLD <code>0.013</code>, PPL <code>4.086</code> vs <code>4.105</code> (1-ulp softmax order diff)</td>
+          </tr>
+          <tr>
+            <td>300 greedy single-token steps</td>
+            <td>1 sequence</td>
+            <td><strong>Byte-identical</strong> to <code>master</code></td>
+          </tr>
+          <tr>
+            <td><code>deepseek4-moe</code> / <code>deepseek41-moe</code> + <code>GGML_SCHED_DEBUG_REALLOC=1</code></td>
+            <td><code>test-llama-context</code></td>
+            <td>Bit-identical without <code>-kvu</code> (DSV4.1 multi-seq &le; <code>3e-8</code>), all passing</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <footer>
+    <div>
+      Explainer for <a href="https://github.com/ggml-org/llama.cpp/pull/34996" target="_blank" rel="noopener">ggml-org/llama.cpp#34996</a>
+      · <strong>Created by neon</strong>
+    </div>
+    <div>
+      <a href="/pr-explainers/">All PR explainers</a> · <a href="/">am17an.github.io</a>
+    </div>
+  </footer>
+</div>
+
+<script>
+// Theme toggle
+(function () {
+  const btn = document.getElementById('themeBtn');
+  const root = document.documentElement;
+  btn.addEventListener('click', () => {
+    const isDark = root.getAttribute('data-theme') === 'dark' ||
+      (!root.getAttribute('data-theme') && matchMedia('(prefers-color-scheme: dark)').matches);
+    root.setAttribute('data-theme', isDark ? 'light' : 'dark');
+  });
+})();
+
+// Section 1: Master vs PR comparison diagram
+(function () {
+  const fig = document.getElementById('cmpFig');
+  const cap = document.getElementById('cmpCap');
+  const btns = document.querySelectorAll('#cmpToggle button');
+
+  function render(mode) {
+    if (mode === 'master') {
+      fig.innerHTML = `
+        <svg viewBox="0 0 800 220" xmlns="http://www.w3.org/2000/svg">
+          <text x="16" y="26" class="t-h">Master: 4 slots with -kvu still duplicate every compressed pool (4× VRAM)</text>
+          ${[0, 1, 2, 3].map((s, i) => {
+            const y = 44 + i * 42;
+            return `
+              <text x="16" y="${y + 22}" class="t-mono">slot ${s}</text>
+              <rect x="76" y="${y}" width="320" height="30" rx="5" fill="var(--prune-soft)" stroke="var(--prune)"/>
+              <text x="236" y="${y + 19}" text-anchor="middle" class="t-prune">duplicated shared prefix blocks (b0..bK)</text>
+              <rect x="404" y="${y}" width="150" height="30" rx="5" fill="var(--raw-soft)" stroke="var(--raw)"/>
+              <text x="479" y="${y + 19}" text-anchor="middle" class="t-raw">unique suffix</text>
+              <rect x="562" y="${y}" width="220" height="30" rx="5" fill="var(--surface-2)" stroke="var(--rule)"/>
+              <text x="672" y="${y + 19}" text-anchor="middle" class="t-m">private compressor + rollback</text>
+            `;
+          }).join('')}
+        </svg>`;
+      cap.innerHTML = '<strong>Master:</strong> Even with <code>-kvu</code>, each sequence keeps its own compressor state and compressed rows, and DSV4.1 multi-stream DSpark verify batches fall back to dense copying.';
+    } else {
+      fig.innerHTML = `
+        <svg viewBox="0 0 800 220" xmlns="http://www.w3.org/2000/svg">
+          <text x="16" y="26" class="t-h">PR #34996: 1 unified pool, prefix blocks stored once &amp; shared by all 4 slots</text>
+          <rect x="16" y="46" width="768" height="150" rx="10" fill="var(--surface-2)" stroke="var(--rule)"/>
+          <text x="32" y="70" class="t-mono">Unified llama_kv_cache pool (CSA / HCA / LID)</text>
+
+          <rect x="32" y="84" width="330" height="94" rx="8" fill="var(--pool-soft)" stroke="var(--pool)" stroke-width="1.5"/>
+          <text x="197" y="116" text-anchor="middle" class="t-pool">Shared prefix blocks (b0..bK)</text>
+          <text x="197" y="136" text-anchor="middle" class="t-m">stored ONCE · tagged with seq_ids {0, 1, 2, 3}</text>
+          <text x="197" y="158" text-anchor="middle" class="t-mono">−75% pool VRAM at 4 slots</text>
+
+          ${[0, 1, 2, 3].map((s, i) => {
+            const x = 378 + (i % 2) * 198;
+            const y = 84 + Math.floor(i / 2) * 50;
+            return `
+              <rect x="${x}" y="${y}" width="186" height="42" rx="6" fill="var(--raw-soft)" stroke="var(--raw)"/>
+              <text x="${x + 93}" y="${y + 18}" text-anchor="middle" class="t-raw">slot ${s} suffix blocks</text>
+              <text x="${x + 93}" y="${y + 33}" text-anchor="middle" class="t-mono">gathered via row list</text>
+            `;
+          }).join('')}
+        </svg>`;
+      cap.innerHTML = '<strong>PR #34996:</strong> Compressed blocks are deduplicated whenever member cells match; multi-slot reads gather rows in one fixed graph topology without dense copying.';
+    }
+  }
+
+  btns.forEach(b => b.addEventListener('click', () => {
+    btns.forEach(x => x.classList.remove('active'));
+    b.classList.add('active');
+    render(b.dataset.mode);
+  }));
+  render('master');
+})();
+
+// Section 3: Interactive block pooling & deduplication simulator
+(function () {
+  const grid = document.getElementById('simGrid');
+  const note = document.getElementById('simNote');
+  const modeBtns = document.querySelectorAll('#poolMode button');
+
+  let overlap = true;
+  let selectedBlock = 'b0';
+
+  const rawCells = [
+    { id: 'r0', pos: 0, seqs: 's0,s1', cls: 'shared' },
+    { id: 'r1', pos: 1, seqs: 's0,s1', cls: 'shared' },
+    { id: 'r2', pos: 2, seqs: 's0,s1', cls: 'shared' },
+    { id: 'r3', pos: 3, seqs: 's0,s1', cls: 'shared' },
+    { id: 'r4', pos: 4, seqs: 's0,s1', cls: 'shared' },
+    { id: 'r5', pos: 5, seqs: 's0,s1', cls: 'shared' },
+    { id: 'r6', pos: 6, seqs: 's0,s1', cls: 'shared' },
+    { id: 'r7', pos: 7, seqs: 's0,s1', cls: 'shared' },
+    { id: 'r8', pos: 8, seqs: 's0', cls: 'seqa' },
+    { id: 'r9', pos: 9, seqs: 's0', cls: 'seqa' },
+    { id: 'r10', pos: 10, seqs: 's0', cls: 'seqa' },
+    { id: 'r11', pos: 11, seqs: 's0', cls: 'seqa' },
+    { id: 'r12', pos: 8, seqs: 's1', cls: 'seqb' },
+    { id: 'r13', pos: 9, seqs: 's1', cls: 'seqb' },
+    { id: 'r14', pos: 10, seqs: 's1', cls: 'seqb' },
+    { id: 'r15', pos: 11, seqs: 's1', cls: 'seqb' },
+  ];
+
+  const blocks = {
+    b0: {
+      label: 'b=0 {s0,s1}',
+      cls: 'shared',
+      own: ['r0', 'r1', 'r2', 'r3'],
+      prev: ['standin', 'standin', 'standin', 'standin'],
+      desc: (ov) => ov
+        ? '<strong>Block b=0 (shared by s0 &amp; s1):</strong> Because overlap is enabled, its 8 members are 4 pre-pos-0 <em>stand-in</em> rows (masked with <code>−inf</code>) + side rows <code>r0..r3</code>. Both sequences share this single pool cell.'
+        : '<strong>Block b=0 (shared by s0 &amp; s1):</strong> No overlap, so it pools its 4 own side rows <code>r0..r3</code>. Stored once and tagged with <code>{s0, s1}</code>.'
+    },
+    b1: {
+      label: 'b=1 {s0,s1}',
+      cls: 'shared',
+      own: ['r4', 'r5', 'r6', 'r7'],
+      prev: ['r0', 'r1', 'r2', 'r3'],
+      desc: (ov) => ov
+        ? '<strong>Block b=1 (shared by s0 &amp; s1):</strong> Pools previous block <code>r0..r3</code> + own block <code>r4..r7</code>. Identical member cell IDs for both sequences → deduplicated into 1 pool cell.'
+        : '<strong>Block b=1 (shared by s0 &amp; s1):</strong> Pools its 4 own side rows <code>r4..r7</code>. Identical member cell IDs → deduplicated into 1 pool cell.'
+    },
+    b2a: {
+      label: 'b=2 {s0}',
+      cls: 'seqa',
+      own: ['r8', 'r9', 'r10', 'r11'],
+      prev: ['r4', 'r5', 'r6', 'r7'],
+      desc: (ov) => ov
+        ? '<strong>Block b=2 for s0:</strong> Sequences diverged at pos 8. Reads shared previous half <code>r4..r7</code> + s0’s own rows <code>r8..r11</code>, producing a dedicated pool cell for <code>s0</code>.'
+        : '<strong>Block b=2 for s0:</strong> Diverged at pos 8; pools s0’s rows <code>r8..r11</code> into its own pool cell.'
+    },
+    b2b: {
+      label: 'b=2 {s1}',
+      cls: 'seqb',
+      own: ['r12', 'r13', 'r14', 'r15'],
+      prev: ['r4', 'r5', 'r6', 'r7'],
+      desc: (ov) => ov
+        ? '<strong>Block b=2 for s1:</strong> Reads the same shared previous half <code>r4..r7</code> + s1’s own rows <code>r12..r15</code>, producing a separate pool cell for <code>s1</code>.'
+        : '<strong>Block b=2 for s1:</strong> Diverged at pos 8; pools s1’s rows <code>r12..r15</code> into its own pool cell.'
+    }
+  };
+
+  function render() {
+    const blk = blocks[selectedBlock];
+    const activeIds = new Set(overlap ? [...blk.prev, ...blk.own] : blk.own);
+    const hasStandin = overlap && blk.prev[0] === 'standin';
+
+    grid.innerHTML = `
+      <div class="sim-row">
+        <div class="sim-label">Side rows<br>(1:1 w/ kv_raw)</div>
+        <div class="cells">
+          ${hasStandin ? '<div class="cell standin">−inf<small>×4 pad</small></div>' : ''}
+          ${rawCells.map(c => `
+            <div class="cell ${activeIds.has(c.id) ? 'highlight' : c.cls}">
+              ${c.id}<small>p${c.pos} (${c.seqs})</small>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+      <div class="sim-row">
+        <div class="sim-label">Pool cells<br>(click a block)</div>
+        <div class="cells">
+          ${Object.entries(blocks).map(([k, b]) => `
+            <div class="cell ${k === selectedBlock ? 'highlight' : b.cls}" data-blk="${k}" style="min-width:110px;">
+              ${b.label}<small>${k.startsWith('b2') ? 'diverged' : 'deduplicated'}</small>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+    `;
+
+    note.innerHTML = blk.desc(overlap);
+
+    grid.querySelectorAll('[data-blk]').forEach(el => {
+      el.addEventListener('click', () => {
+        selectedBlock = el.dataset.blk;
+        render();
+      });
+    });
+  }
+
+  modeBtns.forEach(b => b.addEventListener('click', () => {
+    modeBtns.forEach(x => x.classList.remove('active'));
+    b.classList.add('active');
+    overlap = b.dataset.overlap === 'true';
+    render();
+  }));
+
+  render();
+})();
+</script>
+</body>
+</html>
